@@ -4,7 +4,7 @@
 // is exercised manually against a live API.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { parseArgs, formatResult, formatApplyResponse, formatProblem, VERSION, DEFAULT_API_URL, resolveBaseUrl } from "../cli.mjs";
+import { parseArgs, formatResult, formatApplyResponse, formatProblem, VERSION, DEFAULT_API_URL, resolveBaseUrl, insecureBaseUrlWarning } from "../cli.mjs";
 
 test("VERSION is a semver string", () => {
   assert.match(VERSION, /^\d+\.\d+\.\d+/);
@@ -147,4 +147,13 @@ test("formatApplyResponse: 422 config_invalid and success keep the old rendering
 test("formatProblem: carries the upgrade link", () => {
   const out = formatProblem({ status: 403 }, { title: "quota_exceeded", upgrade: { label: "Pro", url: "https://use.observer/pricing" } });
   assert.ok(out.includes("Upgrade to Pro: https://use.observer/pricing"));
+});
+
+test("insecureBaseUrlWarning: warns on non-https hosts, not on https or loopback", () => {
+  assert.equal(insecureBaseUrlWarning("https://use.observer"), null);
+  assert.equal(insecureBaseUrlWarning("http://localhost:3000"), null);
+  assert.equal(insecureBaseUrlWarning("http://127.0.0.1:3000"), null);
+  assert.equal(insecureBaseUrlWarning("http://[::1]:3000"), null);
+  assert.match(insecureBaseUrlWarning("http://example.com"), /not https/);
+  assert.match(insecureBaseUrlWarning("ftp//bad"), /not a valid URL/);
 });

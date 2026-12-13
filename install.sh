@@ -66,6 +66,40 @@ trap 'rm -f "$tmp"' EXIT
 # -f makes curl exit non-zero on HTTP errors (e.g. a 404 when no release exists
 # yet), so `set -e` aborts before we install a half-written or error-page file.
 curl -fSL --proto '=https' --tlsv1.2 "$url" -o "$tmp"
+
+# Verify the download against the release's SHA256SUMS.txt. A digest that does
+# not match, or a file with no line for this asset, stops the install. A release
+# without the file (or a host without sha256sum/shasum) only warns, unless
+# OBSERVER_REQUIRE_CHECKSUM=1. To pin a version, download that release's asset
+# and SHA256SUMS.txt from https://github.com/$REPO/releases/tag/<tag> yourself.
+sums=$(mktemp)
+trap 'rm -f "$tmp" "$sums"' EXIT
+sums_url="https://github.com/${REPO}/releases/latest/download/SHA256SUMS.txt"
+if command -v sha256sum >/dev/null 2>&1; then
+  digest_of() { sha256sum "$1" | cut -d' ' -f1; }
+elif command -v shasum >/dev/null 2>&1; then
+  digest_of() { shasum -a 256 "$1" | cut -d' ' -f1; }
+else
+  digest_of() { return 1; }
+fi
+if curl -fsSL --proto '=https' --tlsv1.2 "$sums_url" -o "$sums" 2>/dev/null && actual=$(digest_of "$tmp"); then
+  want=$(awk -v a="$asset" '{ f = $2; sub(/^\*/, "", f); if (f == a) { print $1; exit } }' "$sums")
+  if [ -z "$want" ]; then
+    echo "SHA256SUMS.txt has no entry for ${asset}; refusing to install." >&2
+    exit 1
+  fi
+  if [ "$want" != "$actual" ]; then
+    echo "Checksum mismatch for ${asset} (expected $want, got $actual); refusing to install." >&2
+    exit 1
+  fi
+  echo "Checksum verified"
+elif [ "${OBSERVER_REQUIRE_CHECKSUM:-}" = "1" ]; then
+  echo "Could not verify the download (SHA256SUMS.txt or a sha256 tool is unavailable) and OBSERVER_REQUIRE_CHECKSUM=1 is set." >&2
+  exit 1
+else
+  echo "Warning: could not verify the download against SHA256SUMS.txt; continuing." >&2
+fi
+rm -f "$sums"
 chmod +x "$tmp"
 
 # Ensure the destination exists before moving into it. The old script moved into
@@ -84,7 +118,9 @@ if [ -w "$dest" ]; then
   mv "$tmp" "$dest/$BIN"
 elif command -v sudo >/dev/null 2>&1; then
   echo "Elevating to write $dest (set OBSERVER_INSTALL_DIR to a user dir to skip sudo)"
-  sudo mv "$tmp" "$dest/$BIN"
+  # install, not mv: the file ends up owned by root, so the invoking user
+  # cannot rewrite a binary that root will later run.
+  sudo install -m 0755 "$tmp" "$dest/$BIN"
 else
   echo "Cannot write $dest and sudo is unavailable. Set OBSERVER_INSTALL_DIR to a writable dir." >&2
   exit 1

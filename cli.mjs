@@ -30,6 +30,22 @@ export function resolveBaseUrl(envValue) {
   return v.replace(/\/+$/, "");
 }
 
+// A warning for a base URL that would send the API key in cleartext: anything
+// that is not https, except a loopback host. Not an error, so existing setups
+// (a self-hosted server on a private http address) keep working.
+export function insecureBaseUrlWarning(base) {
+  let u;
+  try {
+    u = new URL(base);
+  } catch {
+    return `OBSERVER_API_URL is not a valid URL: ${base}`;
+  }
+  if (u.protocol === "https:") return null;
+  const host = u.hostname.replace(/^\[|\]$/g, "");
+  if (host === "localhost" || host === "::1" || /^127\./.test(host)) return null;
+  return `warning: OBSERVER_API_URL (${u.protocol}//${u.host}) is not https; your API key is sent unencrypted.`;
+}
+
 // Pure arg parser. Never throws / exits — collects unrecognized tokens into
 // `unknown` so main() can reject them. Flags that consume a value refuse to
 // swallow a following flag (so `apply -f --dry-run` is a usage error, not a
@@ -160,6 +176,8 @@ export async function main(argv = process.argv.slice(2)) {
   }
 
   const base = resolveBaseUrl(process.env.OBSERVER_API_URL);
+  const insecure = insecureBaseUrlWarning(base);
+  if (insecure) console.error(insecure);
   const key = env("OBSERVER_API_KEY");
   if (!key) {
     console.error("OBSERVER_API_KEY is not set");
