@@ -1,9 +1,12 @@
 // Pure-helper coverage for the config-as-code CLI (arg parsing + result
 // rendering). Runtime-agnostic: uses node:test so it runs under `node --test`
-// and `bun test` without any dependency install. The fetch/IO path in main()
-// is exercised manually against a live API.
+// and `bun test` without any dependency install. The last tests run the commands
+// as a process against a small local server.
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { createServer } from "node:http";
+import { fileURLToPath } from "node:url";
 import { parseArgs, formatResult, formatApplyResponse, formatProblem, VERSION, DEFAULT_API_URL, resolveBaseUrl, insecureBaseUrlWarning } from "../cli.mjs";
 
 test("VERSION is a semver string", () => {
@@ -156,4 +159,85 @@ test("insecureBaseUrlWarning: warns on non-https hosts, not on https or loopback
   assert.equal(insecureBaseUrlWarning("http://[::1]:3000"), null);
   assert.match(insecureBaseUrlWarning("http://example.com"), /not https/);
   assert.match(insecureBaseUrlWarning("ftp//bad"), /not a valid URL/);
+});
+
+test("formatApplyResponse: a 2xx that is not from the API is not an apply", () => {
+  assert.match(formatApplyResponse({ ok: true, status: 200 }, null), /Nothing was applied/);
+});
+
+// The commands run as a process against a small local server.
+async function withServer(handler, fn) {
+  const seen = [];
+  const server = createServer((req, res) => {
+    seen.push(req.url);
+    handler(req, res);
+  });
+  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  try {
+    await fn(`http://127.0.0.1:${server.address().port}`, seen);
+  } finally {
+    server.close();
+  }
+}
+
+const bin = fileURLToPath(new URL("../bin.mjs", import.meta.url));
+const direct = fileURLToPath(new URL("../cli.mjs", import.meta.url));
+
+function runCli(entry, args, base) {
+  const child = spawn(process.execPath, [entry, ...args], {
+    env: { ...process.env, OBSERVER_API_URL: base, OBSERVER_API_KEY: "obs_pub_test" },
+    stdio: ["pipe", "pipe", "pipe"],
+  });
+  let out = "";
+  // A slow reader, as in `observer export | gzip`: the pipe fills up first.
+  setTimeout(() => child.stdout.on("data", (d) => (out += d)), 300);
+  child.stdin.end("version: 1\n");
+  return new Promise((r) => child.on("close", (code) => r({ code, out })));
+}
+
+test("a long export reaches a pipe whole", async () => {
+  const body = "service: web\n".repeat(40_000);
+  await withServer(
+    (_req, res) => res.setHeader("content-type", "text/yaml").end(body),
+    async (base) => {
+      const r = await runCli(bin, ["export", "--format", "yaml"], base);
+      assert.equal(r.code, 0);
+      assert.equal(r.out.length, body.length);
+    },
+  );
+});
+
+test("one command sends one request, from both entries", async () => {
+  await withServer(
+    (_req, res) => res.setHeader("content-type", "application/json").end('{"summary":{"created":1}}'),
+    async (base, seen) => {
+      assert.equal((await runCli(bin, ["apply", "-f", "-"], base)).code, 0);
+      assert.equal(seen.length, 1);
+      assert.equal((await runCli(direct, ["apply", "-f", "-"], base)).code, 0);
+      assert.equal(seen.length, 2);
+    },
+  );
+});
+
+test("an apply answered by something else fails", async () => {
+  await withServer(
+    (_req, res) => res.setHeader("content-type", "text/html").end("<html></html>"),
+    async (base) => assert.equal((await runCli(bin, ["apply", "-f", "-"], base)).code, 1),
+  );
+});
+
+test("a missing file and an unreachable server are one line each, not a stack trace", async () => {
+  const run = (args) =>
+    new Promise((resolve) => {
+      const child = spawn(process.execPath, [bin, ...args], {
+        env: { ...process.env, OBSERVER_API_URL: "http://127.0.0.1:9", OBSERVER_API_KEY: "obs_pub_test" },
+      });
+      let err = "";
+      child.stderr.on("data", (d) => (err += d));
+      child.on("close", (code) => resolve({ code, err }));
+    });
+  assert.deepEqual(await run(["apply", "-f", "/no/such/observer.yaml"]), { code: 1, err: "Cannot open /no/such/observer.yaml: no such file\n" });
+  const r = await run(["export"]);
+  assert.equal(r.code, 1);
+  assert.match(r.err, /^Cannot reach http:\/\/127\.0\.0\.1:9 \(.+\)\. Check OBSERVER_API_URL and your network\.\n$/);
 });

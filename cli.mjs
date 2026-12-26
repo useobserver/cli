@@ -13,6 +13,7 @@
 // Exit codes: 0 ok · 1 validation failure / error · 2 usage error.
 
 import { readFileSync, writeFileSync } from "node:fs";
+import { pathToFileURL } from "node:url";
 import pkg from "./package.json" with { type: "json" };
 
 export const VERSION = pkg.version;
@@ -92,10 +93,15 @@ export function formatProblem(res, json) {
   return lines.join("\n");
 }
 
+// A 2xx answer that is not JSON did not come from the API (a proxy, a login
+// page, a wrong OBSERVER_API_URL), so nothing was applied.
+const NOT_OBSERVER = "The server's answer is not from the Observer API. Nothing was applied; check OBSERVER_API_URL.";
+
 // The output for an apply response: the plan / result on success, the config
 // validation errors on a 422 config_invalid, and the problem otherwise (a 403
 // or 429 is not a validation failure and must not read as "Applied: 0").
 export function formatApplyResponse(res, json) {
+  if (res?.ok && !json) return NOT_OBSERVER;
   if (res?.ok) return formatResult(json);
   if (res?.status === 422 && json?.title === "config_invalid") return formatResult(json);
   return formatProblem(res, json);
@@ -128,6 +134,17 @@ export function formatResult(json) {
   return (detail.length ? `${head}\n${detail.join("\n")}` : head) + warnings;
 }
 
+// What went wrong when no answer came at all: a file that can't be read or
+// written, or a server that can't be reached. One line, no stack trace. Pure.
+export function formatFailure(e, base) {
+  if (e?.syscall && e?.path) return `Cannot ${e.syscall === "open" || e.syscall === "read" ? "open" : e.syscall} ${e.path}: ${e.code === "ENOENT" ? "no such file" : e.code}`;
+  if (e?.message === "fetch failed") {
+    const why = e.cause?.code || e.cause?.message;
+    return `Cannot reach ${base}${why ? ` (${why})` : ""}. Check OBSERVER_API_URL and your network.`;
+  }
+  return `Error: ${e?.message ?? e}`;
+}
+
 const HELP = `observer ${VERSION} — Observer config-as-code CLI
 
 Usage:
@@ -142,6 +159,16 @@ Environment:
 
 Exit codes: 0 ok · 1 validation/error · 2 usage error.`;
 
+// Resolves once the stream took all of the text. process.exit() drops what a
+// pipe has not read yet: only the first 64 KB of a long export got through.
+function print(stream, text) {
+  return new Promise((resolve, reject) => {
+    // A reader that stopped early (`| head`) is not a failure.
+    stream.once("error", (e) => (e.code === "EPIPE" ? resolve() : reject(e)));
+    stream.write(text.endsWith("\n") ? text : `${text}\n`, () => resolve());
+  });
+}
+
 function env(name, fallback) {
   const v = process.env[name];
   return v == null || v === "" ? fallback : v;
@@ -154,6 +181,15 @@ const isVersionToken = (t) => t === "version" || t === "--version" || t === "-v"
 const isHelpToken = (t) => t === "help" || t === "--help" || t === "-h";
 
 export async function main(argv = process.argv.slice(2)) {
+  try {
+    await run(argv);
+  } catch (e) {
+    console.error(formatFailure(e, resolveBaseUrl(process.env.OBSERVER_API_URL)));
+    process.exit(1);
+  }
+}
+
+async function run(argv) {
   const first = argv[0];
   if (isVersionToken(first)) {
     console.log(VERSION);
@@ -199,9 +235,9 @@ export async function main(argv = process.argv.slice(2)) {
     const out = formatApplyResponse({ ok: res.ok, status: res.status, statusText: res.statusText, retryAfter: res.headers.get("retry-after") }, json);
     // Plans and validation errors go to stdout as before; other failures
     // (auth, plan, rate limit, server) to stderr.
-    if (res.ok || json?.title === "config_invalid") console.log(out);
-    else console.error(out);
-    process.exit(res.ok ? 0 : 1);
+    const applied = res.ok && json !== null;
+    await print(applied || json?.title === "config_invalid" ? process.stdout : process.stderr, out);
+    process.exit(applied ? 0 : 1);
   }
 
   if (args.cmd === "export") {
@@ -216,7 +252,7 @@ export async function main(argv = process.argv.slice(2)) {
     }
     const text = args.format === "yaml" ? await res.text() : JSON.stringify(await res.json(), null, 2);
     if (args.out) writeFileSync(args.out, text);
-    else process.stdout.write(text.endsWith("\n") ? text : text + "\n");
+    else await print(process.stdout, text);
     process.exit(0);
   }
 
@@ -226,5 +262,7 @@ export async function main(argv = process.argv.slice(2)) {
 }
 
 // Only run when invoked directly as `node cli.mjs` (so tests can import the pure
-// helpers). The compiled binary + npx entry is bin.mjs, which calls main().
-if (import.meta.url === `file://${process.argv[1]}`) main();
+// helpers). The compiled binary + npx entry is bin.mjs, which calls main(). In
+// that binary every module has the entry's URL, so the URL alone is not enough:
+// it ran each command twice, two applies at the same moment.
+if (process.argv[1]?.endsWith("cli.mjs") && import.meta.url === pathToFileURL(process.argv[1]).href) main();
