@@ -6,23 +6,24 @@ name: Build CLI binaries + GitHub release
 # SSH deploy keys cannot push workflow files, so this file lives in the public
 # repo as a one-time manual install.
 #
-# Runs in the PUBLIC repo (useobserver/cli) on cli-v* tags forwarded by
-# mirror.sh. Produces five Bun-compiled binaries + checksums and attaches them
-# to a public GitHub Release, then force-moves the floating major tag (`v1`
-# for every cli-v1.x.y) so `uses: useobserver/cli@v1` resolves to the newest
-# release of that major.
+# Runs in the PUBLIC repo (useobserver/cli), where GitHub's machines are free,
+# on cli-v* tags forwarded by mirror.sh. Every binary is built on its own system:
+# `bun compile --trim` makes a much smaller file, but can't build for
+# another system. Each machine then runs the CLI's tests against the file it
+# made, because a part that --trim left out by mistake only shows when it is
+# used. Only if all five pass does the release job publish them, with
+# checksums, and force-move the floating major tag (`v1` for every cli-v1.x.y)
+# so `uses: useobserver/cli@v1` resolves to the newest release of that major.
 #
-# Runs on macos-latest (Apple Silicon). Bun cross-compiles every target from
-# macOS, AND the two darwin binaries are ad-hoc code-signed here with the real
-# `codesign`. This is deliberate: Bun's cross-compiled darwin binaries carry a
-# "linker-signed" ad-hoc signature that the macOS kernel rejects as invalid
-# ("code or signature have been modified"), so a binary built on Linux is killed
-# with SIGKILL on every Mac. Signing on a real macOS host produces a valid
-# ad-hoc signature; the smoke test then RUNS the host-arch darwin binary so a
-# bad signature fails the job before publish.
+# The macOS binaries are ad-hoc signed with the real `codesign`, before the
+# tests: macOS kills a file whose signature doesn't match its bytes, so a bad
+# signature fails the job too.
 #
-# Local build (private monorepo):  bun run --cwd apps/cli build:binaries
-# Local build (public mirror):     bun run build:binaries
+# To try a build without releasing it, run the workflow by hand: it stops after
+# the builds and keeps the files for 30 days.
+#
+# Local build (private monorepo):  bun run --cwd apps/cli build:binary
+# Local build (public mirror):     bun run build:binary
 
 on:
   push:
@@ -31,123 +32,194 @@ on:
   workflow_dispatch:
     inputs:
       ref:
-        description: "Tag or branch to build from"
+        description: "Tag or branch to build from (empty = the one this runs on)"
         required: false
-        default: "main"
+        default: ""
 
 permissions:
-  contents: write # required to create a Release + upload assets
+  contents: read
 
 jobs:
-  release:
-    name: Build CLI binaries
-    runs-on: macos-latest
+  build:
+    name: ${{ matrix.file }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false # one failing system shouldn't hide what the others say
+      matrix:
+        include:
+          - { runner: ubuntu-24.04, file: observer-linux-x64 }
+          - { runner: ubuntu-24.04-arm, file: observer-linux-arm64 }
+          - { runner: macos-15-intel, file: observer-darwin-x64 }
+          - { runner: macos-15, file: observer-darwin-arm64 }
+          - { runner: windows-2025, file: observer-windows-x64.exe }
+    defaults:
+      run:
+        shell: bash
     steps:
       - name: Checkout
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.event.inputs.ref || github.ref }}
           fetch-depth: 1
+          persist-credentials: false
 
       - name: Setup Node
-        uses: actions/setup-node@v7
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: "24"
 
       - name: Setup Bun
-        uses: oven-sh/setup-bun@v2
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
-          bun-version: 1.3.6
+          bun-version: 1.5.0
 
       - name: Unit tests (Node source)
         run: node --test
+
+      - name: Build
+        run: bun run build:binary
+
+      - name: Ad-hoc code-sign the macOS binary
+        # Before the tests, the compressed copy and the checksums: signing
+        # changes the bytes.
+        if: runner.os == 'macOS'
+        run: |
+          codesign --force --sign - --timestamp=none "dist/${{ matrix.file }}"
+          codesign --verify --verbose=2 "dist/${{ matrix.file }}"
+
+      - name: Test the binary
+        # The same commands as in the unit tests, run by the file people
+        # download, and one real request to Observer over https.
+        env:
+          OBSERVER_CLI_BIN: dist/${{ matrix.file }}
+          OBSERVER_CLI_TEST_ONLINE: "1"
+        run: node --test test/cli.test.mjs
+
+      - name: Compress
+        # What install.sh downloads. Windows has no install script and no gzip,
+        # so people there get a zip with observer.exe in it.
+        if: runner.os != 'Windows'
+        run: gzip -9 -n -k "dist/${{ matrix.file }}"
+
+      - name: Compress (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          Copy-Item "dist/${{ matrix.file }}" observer.exe
+          Compress-Archive observer.exe dist/observer-windows-x64.zip
+
+      - name: Sizes
+        run: ls -l dist
+
+      - name: Keep the files
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ matrix.file }}
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 30
+
+  release:
+    name: Publish the release
+    needs: build
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/cli-v')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write # required to create a Release + upload assets
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 1
+
+      - name: Collect the files
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: dist
+          merge-multiple: true
 
       - name: Resolve version
         id: version
         run: |
           VERSION=$(node -p "require('./package.json').version")
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
-          if [[ "$GITHUB_REF" == refs/tags/cli-v* ]]; then
-            TAG_VERSION=${GITHUB_REF#refs/tags/cli-v}
-            if [[ "$TAG_VERSION" != "$VERSION" ]]; then
-              echo "::warning::Tag cli-v$TAG_VERSION does not match package.json version $VERSION"
-            fi
+          TAG_VERSION=${GITHUB_REF#refs/tags/cli-v}
+          if [[ "$TAG_VERSION" != "$VERSION" ]]; then
+            echo "::warning::Tag cli-v$TAG_VERSION does not match package.json version $VERSION"
           fi
-
-      - name: Build all targets
-        run: bun run build:binaries
-
-      - name: Ad-hoc code-sign the macOS binaries
-        # Bun's cross-compiled darwin binaries ship an invalid "linker-signed"
-        # ad-hoc signature; re-sign with the real codesign so the macOS kernel
-        # accepts them. Must run BEFORE checksums (signing changes the bytes).
-        run: |
-          for bin in dist/observer-darwin-arm64 dist/observer-darwin-x64; do
-            codesign --force --sign - --timestamp=none "$bin"
-            codesign --verify --verbose=2 "$bin"
-          done
-
-      - name: Smoke-test the compiled binary
-        # The release ships Bun-compiled executables, NOT the Node source the
-        # unit tests run under. Run the freshly built host-arch (darwin-arm64)
-        # binary so a Bun/compile/bundle regression OR an invalid code signature
-        # fails the job before publish. (A bad signature SIGKILLs this step.)
-        run: |
-          chmod +x dist/observer-darwin-arm64
-          ./dist/observer-darwin-arm64 --version
 
       - name: Generate checksums
         working-directory: dist
         run: |
-          shasum -a 256 observer-* > SHA256SUMS.txt
+          sha256sum observer-* > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
-      - name: Upload build artifacts (workflow_dispatch retention)
-        if: github.event_name == 'workflow_dispatch'
-        uses: actions/upload-artifact@v7
-        with:
-          name: observer-cli-binaries-${{ steps.version.outputs.version }}
-          path: dist/*
-          retention-days: 30
+      # Release notes = this version's section of CHANGELOG.md, written by a
+      # person, then how to install it. GitHub's generated notes stay off: they
+      # would list mirror sync commits.
+      - name: Release notes
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          awk -v v="$VERSION" '
+            $0 ~ "^## " v "([ (]|$)" { on = 1; next }
+            on && /^## / { exit }
+            on { print }
+          ' CHANGELOG.md | sed '/./,$!d' > release-notes.md
+          if ! grep -q '[^[:space:]]' release-notes.md; then
+            echo "::error::CHANGELOG.md has no section for $VERSION"
+            exit 1
+          fi
+          cat >> release-notes.md <<'NOTES'
+
+          ## Install or upgrade
+
+          ```sh
+          curl -fsSL https://raw.githubusercontent.com/useobserver/cli/main/install.sh | sh
+          ```
+
+          In a GitHub workflow, `uses: useobserver/cli@v1` picks up new 1.x releases by itself.
+
+          ## Files
+
+          One file for each system, with nothing else to install.
+
+          | System | File |
+          |---|---|
+          | Linux, Intel or AMD | `observer-linux-x64` |
+          | Linux, ARM | `observer-linux-arm64` |
+          | macOS, Apple silicon | `observer-darwin-arm64` |
+          | macOS, Intel | `observer-darwin-x64` |
+          | Windows | `observer-windows-x64.zip`, or `observer-windows-x64.exe` as it is |
+
+          The files ending in `.gz` are the same programs, compressed. The install script uses those.
+
+          To check a download, put `SHA256SUMS.txt` next to it and run `sha256sum -c SHA256SUMS.txt --ignore-missing`.
+          NOTES
 
       - name: Create GitHub Release
         # softprops/action-gh-release updates an existing release for the tag if
         # one already exists, so re-running the workflow for a tag is idempotent.
-        if: startsWith(github.ref, 'refs/tags/cli-v')
-        uses: softprops/action-gh-release@v3
+        uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4
         with:
           tag_name: ${{ github.ref_name }}
           name: Observer CLI ${{ steps.version.outputs.version }}
-          generate_release_notes: true
+          body_path: release-notes.md
           fail_on_unmatched_files: true
           files: |
             dist/observer-linux-x64
+            dist/observer-linux-x64.gz
             dist/observer-linux-arm64
+            dist/observer-linux-arm64.gz
             dist/observer-darwin-x64
+            dist/observer-darwin-x64.gz
             dist/observer-darwin-arm64
+            dist/observer-darwin-arm64.gz
             dist/observer-windows-x64.exe
+            dist/observer-windows-x64.zip
             dist/SHA256SUMS.txt
-          body: |
-            Standalone Bun-compiled `observer` CLI binaries. No runtime install
-            required on the target host — each binary embeds the Bun runtime.
-
-            ## Install
-
-            ```sh
-            curl -fsSL https://raw.githubusercontent.com/useobserver/cli/main/install.sh | sh
-            ```
-
-            ## Download
-
-            | Platform    | File                          |
-            |-------------|-------------------------------|
-            | Linux x64   | `observer-linux-x64`          |
-            | Linux arm64 | `observer-linux-arm64`        |
-            | macOS x64   | `observer-darwin-x64`         |
-            | macOS arm64 | `observer-darwin-arm64`       |
-            | Windows x64 | `observer-windows-x64.exe`    |
-
-            Verify with `sha256sum -c SHA256SUMS.txt`.
 
       - name: Move the floating major tag
         # The GitHub Action is consumed as `uses: useobserver/cli@v1`, which
@@ -155,7 +227,6 @@ jobs:
         # failed build never moves it. Stable tags only (cli-vX.Y.Z); a
         # pre-release suffix leaves the major tag where it is. Pushes made
         # with GITHUB_TOKEN do not trigger workflows, so this cannot loop.
-        if: startsWith(github.ref, 'refs/tags/cli-v')
         env:
           TAG: ${{ github.ref_name }}
         run: |
