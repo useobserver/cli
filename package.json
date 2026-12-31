@@ -1,6 +1,6 @@
 {
   "name": "observer-cli",
-  "version": "1.1.2",
+  "version": "1.2.0",
   "description": "Observer config-as-code CLI: apply and export Observer configuration via the public API.",
   "type": "module",
   "bin": {
@@ -18,8 +18,7 @@
   },
   "scripts": {
     "test": "node --test",
-    "build:binary": "bun run scripts/build-binary.mjs",
-    "build:binaries": "bun run scripts/build-binary.mjs --all"
+    "build:binary": "bun run scripts/build-binary.mjs"
   },
   "repository": {
     "type": "git",

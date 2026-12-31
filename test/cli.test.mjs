@@ -5,7 +5,10 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
+import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs, formatResult, formatApplyResponse, formatDeleteResponse, formatProblem, VERSION, DEFAULT_API_URL, resolveBaseUrl, insecureBaseUrlWarning } from "../cli.mjs";
 
@@ -202,20 +205,83 @@ async function withServer(handler, fn) {
   }
 }
 
-const bin = fileURLToPath(new URL("../bin.mjs", import.meta.url));
-const direct = fileURLToPath(new URL("../cli.mjs", import.meta.url));
+// OBSERVER_CLI_BIN runs the same commands with a compiled binary instead of
+// Node. The release does that on every system before it publishes the file.
+const binary = process.env.OBSERVER_CLI_BIN;
+const script = (name) => [process.execPath, fileURLToPath(new URL(`../${name}`, import.meta.url))];
+const bin = binary ? [resolve(binary)] : script("bin.mjs");
+const direct = script("cli.mjs");
 
-function runCli(entry, args, base, { readAfter = 300 } = {}) {
-  const child = spawn(process.execPath, [entry, ...args], {
-    env: { ...process.env, OBSERVER_API_URL: base, OBSERVER_API_KEY: "obs_pub_test" },
+function runCli([program, ...entry], args, base, { readAfter = 300, env = { OBSERVER_API_KEY: "obs_pub_test" }, cwd } = {}) {
+  const { OBSERVER_API_KEY: _key, ...rest } = process.env;
+  const child = spawn(program, [...entry, ...args], {
+    env: { ...rest, OBSERVER_API_URL: base, ...env },
     stdio: ["pipe", "pipe", "pipe"],
+    cwd,
   });
   let out = "";
+  let err = "";
+  child.stderr.on("data", (d) => (err += d));
   // A slow reader, as in `observer export | gzip`: the pipe fills up first.
   setTimeout(() => child.stdout.on("data", (d) => (out += d)), readAfter);
+  child.stdin.on("error", () => {}); // a command that reads no input may end first
   child.stdin.end("version: 1\n");
-  return new Promise((r) => child.on("close", (code) => r({ code, out })));
+  return new Promise((r, reject) => child.on("error", reject).on("close", (code) => r({ code, out, err })));
 }
+
+test("--version and --help answer on their own", async () => {
+  const v = await runCli(bin, ["--version"], "", { readAfter: 0 });
+  assert.deepEqual(v, { code: 0, out: `${VERSION}\n`, err: "" });
+  const h = await runCli(bin, ["--help"], "", { readAfter: 0 });
+  assert.equal(h.code, 0);
+  assert.match(h.out, /^observer \d.*\n\nUsage:\n/);
+  assert.equal((await runCli(bin, [], "", { readAfter: 0 })).code, 2);
+});
+
+test("a plan prints what the server says, accents and marks included", async () => {
+  const answer = { dry_run: true, summary: { created: 1 }, diff: { metrics: [{ key: "a", action: "create" }] }, warnings: [{ path: "métrique", message: "“new”" }] };
+  await withServer(
+    (_req, res) => res.setHeader("content-type", "application/json").end(JSON.stringify(answer)),
+    async (base, seen) => {
+      const dir = mkdtempSync(join(tmpdir(), "obs-cli-"));
+      writeFileSync(join(dir, "observer.yaml"), "metrics: []\n");
+      const r = await runCli(bin, ["apply", "-f", "observer.yaml", "--dry-run", "--prune"], base, { cwd: dir, readAfter: 0 });
+      assert.deepEqual(r, { code: 0, out: "Plan: 1 created, 0 updated, 0 unchanged\n  + metric a\nWarnings:\n  ! métrique: “new”\n", err: "" });
+      assert.deepEqual(seen, ["/api/v1/config/apply?dryRun=true&prune=true"]);
+    },
+  );
+});
+
+test("export writes the file it is told to", async () => {
+  await withServer(
+    (_req, res) => res.setHeader("content-type", "application/json").end('{"metrics":[{"key":"é"}]}'),
+    async (base) => {
+      const dir = mkdtempSync(join(tmpdir(), "obs-cli-"));
+      assert.deepEqual(await runCli(bin, ["export", "-o", "out.json"], base, { cwd: dir, readAfter: 0 }), { code: 0, out: "", err: "" });
+      assert.deepEqual(JSON.parse(readFileSync(join(dir, "out.json"), "utf8")), { metrics: [{ key: "é" }] });
+    },
+  );
+});
+
+test("the binary takes the key from a .env beside the document", { skip: !binary }, async () => {
+  await withServer(
+    (req, res) => res.setHeader("content-type", "text/yaml").end(`key: ${req.headers.authorization}\n`),
+    async (base) => {
+      const dir = mkdtempSync(join(tmpdir(), "obs-cli-"));
+      writeFileSync(join(dir, ".env"), "OBSERVER_API_KEY=obs_pub_dotenv\n");
+      const r = await runCli(bin, ["export", "--format", "yaml"], base, { cwd: dir, env: {}, readAfter: 0 });
+      assert.deepEqual(r, { code: 0, out: "key: Bearer obs_pub_dotenv\n", err: "" });
+    },
+  );
+});
+
+// The only way to see that the trimmed binary kept what https needs. Answers
+// 401 without a valid key; off unless the release asks for it.
+test("the binary reaches Observer over https", { skip: !process.env.OBSERVER_CLI_TEST_ONLINE }, async () => {
+  const r = await runCli(bin, ["export"], "https://use.observer", { env: { OBSERVER_API_KEY: "not-a-key" } });
+  assert.equal(r.code, 1);
+  assert.match(r.err, /^export failed\. Error 401: /);
+});
 
 test("a long export reaches a pipe whole", async () => {
   const body = "service: web\n".repeat(40_000);
@@ -245,7 +311,7 @@ test("delete sends one DELETE for the named thing, and fails when it is refused"
   await withServer(
     (_req, res) => res.setHeader("content-type", "application/json").end('{"deleted":true,"id":"1","config_key":"api"}'),
     async (base, seen) => {
-      assert.deepEqual(await runCli(bin, ["delete", "metric", "api", "--cascade"], base, { readAfter: 0 }), { code: 0, out: "Deleted metric api\n" });
+      assert.deepEqual(await runCli(bin, ["delete", "metric", "api", "--cascade"], base, { readAfter: 0 }), { code: 0, out: "Deleted metric api\n", err: "" });
       assert.equal((await runCli(bin, ["delete", "page", "hello", "--console-made"], base)).code, 0);
       assert.equal((await runCli(bin, ["delete", "page"], base)).code, 2);
       assert.deepEqual(seen, ["DELETE /api/v1/metrics/api?cascade=true", "DELETE /api/v1/pages/hello?console_made=true"]);
@@ -265,17 +331,11 @@ test("an apply answered by something else fails", async () => {
 });
 
 test("a missing file and an unreachable server are one line each, not a stack trace", async () => {
-  const run = (args) =>
-    new Promise((resolve) => {
-      const child = spawn(process.execPath, [bin, ...args], {
-        env: { ...process.env, OBSERVER_API_URL: "http://127.0.0.1:9", OBSERVER_API_KEY: "obs_pub_test" },
-      });
-      let err = "";
-      child.stderr.on("data", (d) => (err += d));
-      child.on("close", (code) => resolve({ code, err }));
-    });
-  assert.deepEqual(await run(["apply", "-f", "/no/such/observer.yaml"]), { code: 1, err: "Cannot open /no/such/observer.yaml: no such file\n" });
-  const r = await run(["export"]);
+  const base = "http://127.0.0.1:9";
+  const missing = await runCli(bin, ["apply", "-f", "/no/such/observer.yaml"], base);
+  assert.equal(missing.code, 1);
+  assert.match(missing.err, /^Cannot open .*observer\.yaml: no such file\n$/); // Windows names the whole path
+  const r = await runCli(bin, ["export"], base);
   assert.equal(r.code, 1);
   assert.match(r.err, /^Cannot reach http:\/\/127\.0\.0\.1:9 \(.+\)\. Check OBSERVER_API_URL and your network\.\n$/);
 });

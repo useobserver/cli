@@ -14,7 +14,6 @@
 // Exit codes: 0 ok · 1 validation failure / error · 2 usage error.
 
 import { readFileSync, writeFileSync } from "node:fs";
-import { pathToFileURL } from "node:url";
 import pkg from "./package.json" with { type: "json" };
 
 export const VERSION = pkg.version;
@@ -168,11 +167,11 @@ export function formatResult(json) {
 // What went wrong when no answer came at all: a file that can't be read or
 // written, or a server that can't be reached. One line, no stack trace. Pure.
 export function formatFailure(e, base) {
-  if (e?.syscall && e?.path) return `Cannot ${e.syscall === "open" || e.syscall === "read" ? "open" : e.syscall} ${e.path}: ${e.code === "ENOENT" ? "no such file" : e.code}`;
-  if (e?.message === "fetch failed") {
-    const why = e.cause?.code || e.cause?.message;
+  if (e?.unreachable) {
+    const why = e.cause?.code || e.cause?.message || e.code;
     return `Cannot reach ${base}${why ? ` (${why})` : ""}. Check OBSERVER_API_URL and your network.`;
   }
+  if (e?.syscall && e?.path) return `Cannot ${e.syscall === "open" || e.syscall === "read" ? "open" : e.syscall} ${e.path}: ${e.code === "ENOENT" ? "no such file" : e.code}`;
   return `Error: ${e?.message ?? e}`;
 }
 
@@ -197,14 +196,17 @@ Environment:
 
 Exit codes: 0 ok · 1 validation/error · 2 usage error.`;
 
-// Resolves once the stream took all of the text. process.exit() drops what a
-// pipe has not read yet: only the first 64 KB of a long export got through.
-function print(stream, text) {
-  return new Promise((resolve, reject) => {
-    // A reader that stopped early (`| head`) is not a failure.
-    stream.once("error", (e) => (e.code === "EPIPE" ? resolve() : reject(e)));
-    stream.write(text.endsWith("\n") ? text : `${text}\n`, () => resolve());
-  });
+// Text for console.log and console.error, which add the last newline themselves.
+const line = (text) => text.replace(/\n$/, "");
+
+// A request that got no answer. Node and Bun word that differently, so it is
+// marked here and formatFailure needs to know neither wording.
+async function request(url, init) {
+  try {
+    return await fetch(url, init);
+  } catch (e) {
+    throw Object.assign(e, { unreachable: true });
+  }
 }
 
 function env(name, fallback) {
@@ -219,34 +221,37 @@ const isVersionToken = (t) => t === "version" || t === "--version" || t === "-v"
 const isHelpToken = (t) => t === "help" || t === "--help" || t === "-h";
 
 export async function main(argv = process.argv.slice(2)) {
+  // exitCode, never process.exit(): that drops what a pipe has not read yet, and
+  // only the first 64 KB of a long export got through.
   try {
-    await run(argv);
+    process.exitCode = await run(argv);
   } catch (e) {
     console.error(formatFailure(e, resolveBaseUrl(process.env.OBSERVER_API_URL)));
-    process.exit(1);
+    process.exitCode = 1;
   }
 }
 
+// Runs one command and returns its exit code.
 async function run(argv) {
   const first = argv[0];
   if (isVersionToken(first)) {
     console.log(VERSION);
-    process.exit(0);
+    return 0;
   }
   if (argv.length === 0) {
     console.log(HELP);
-    process.exit(2);
+    return 2;
   }
   if (isHelpToken(first)) {
     console.log(HELP);
-    process.exit(0);
+    return 0;
   }
 
   const args = parseArgs(argv);
   if (args.unknown.length) {
     console.error(`unrecognized argument(s): ${args.unknown.join(", ")}\n`);
     console.error(HELP);
-    process.exit(2);
+    return 2;
   }
 
   const base = resolveBaseUrl(process.env.OBSERVER_API_URL);
@@ -255,7 +260,7 @@ async function run(argv) {
   const key = env("OBSERVER_API_KEY");
   if (!key) {
     console.error("OBSERVER_API_KEY is not set");
-    process.exit(2);
+    return 2;
   }
   const authHeaders = { Authorization: `Bearer ${key}` };
 
@@ -264,7 +269,7 @@ async function run(argv) {
     const qs = new URLSearchParams();
     if (args.dryRun) qs.set("dryRun", "true");
     if (args.prune) qs.set("prune", "true");
-    const res = await fetch(`${base}/api/v1/config/apply?${qs}`, {
+    const res = await request(`${base}/api/v1/config/apply?${qs}`, {
       method: "POST",
       headers: { ...authHeaders, "Content-Type": "text/yaml" },
       body,
@@ -274,47 +279,48 @@ async function run(argv) {
     // Plans and validation errors go to stdout as before; other failures
     // (auth, plan, rate limit, server) to stderr.
     const applied = res.ok && json !== null;
-    await print(applied || json?.title === "config_invalid" ? process.stdout : process.stderr, out);
-    process.exit(applied ? 0 : 1);
+    if (applied || json?.title === "config_invalid") console.log(line(out));
+    else console.error(line(out));
+    return applied ? 0 : 1;
   }
 
   if (args.cmd === "export") {
     const qs = new URLSearchParams();
     if (args.all) qs.set("all", "true");
     qs.set("format", args.format === "yaml" ? "yaml" : "json");
-    const res = await fetch(`${base}/api/v1/config/export?${qs}`, { headers: authHeaders });
+    const res = await request(`${base}/api/v1/config/export?${qs}`, { headers: authHeaders });
     if (!res.ok) {
       const json = await res.json().catch(() => null);
       console.error(`export failed. ${formatProblem({ status: res.status, statusText: res.statusText, retryAfter: res.headers.get("retry-after") }, json)}`);
-      process.exit(1);
+      return 1;
     }
     const text = args.format === "yaml" ? await res.text() : JSON.stringify(await res.json(), null, 2);
     if (args.out) writeFileSync(args.out, text);
-    else await print(process.stdout, text);
-    process.exit(0);
+    else console.log(line(text));
+    return 0;
   }
 
   if (args.cmd === "delete") {
     const qs = new URLSearchParams();
     if (args.cascade) qs.set("cascade", "true");
     if (args.consoleMade) qs.set("console_made", "true");
-    const res = await fetch(`${base}/api/v1/${args.kind}/${encodeURIComponent(args.target)}?${qs}`, { method: "DELETE", headers: authHeaders });
+    const res = await request(`${base}/api/v1/${args.kind}/${encodeURIComponent(args.target)}?${qs}`, { method: "DELETE", headers: authHeaders });
     const json = await res.json().catch(() => null);
     const deleted = res.ok && json?.deleted === true;
-    await print(
-      deleted ? process.stdout : process.stderr,
-      formatDeleteResponse({ ok: res.ok, status: res.status, statusText: res.statusText, retryAfter: res.headers.get("retry-after") }, json, args),
-    );
-    process.exit(deleted ? 0 : 1);
+    const out = formatDeleteResponse({ ok: res.ok, status: res.status, statusText: res.statusText, retryAfter: res.headers.get("retry-after") }, json, args);
+    if (deleted) console.log(line(out));
+    else console.error(line(out));
+    return deleted ? 0 : 1;
   }
 
   console.error(`unknown command: ${args.cmd}\n`);
   console.error(HELP);
-  process.exit(2);
+  return 2;
 }
 
 // Only run when invoked directly as `node cli.mjs` (so tests can import the pure
 // helpers). The compiled binary + npx entry is bin.mjs, which calls main(). In
 // that binary every module has the entry's URL, so the URL alone is not enough:
-// it ran each command twice, two applies at the same moment.
-if (process.argv[1]?.endsWith("cli.mjs") && import.meta.url === pathToFileURL(process.argv[1]).href) main();
+// it ran each command twice, two applies at the same moment. By name, because
+// importing node:url for a full comparison makes the binary 5 MB bigger.
+if (process.argv[1]?.endsWith("cli.mjs") && import.meta.url.endsWith("/cli.mjs")) main();

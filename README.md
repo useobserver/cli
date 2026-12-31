@@ -50,10 +50,12 @@ Or download a specific binary directly from the
 | Linux arm64     | `observer-linux-arm64`         |
 | macOS Intel     | `observer-darwin-x64`          |
 | macOS Apple     | `observer-darwin-arm64`        |
-| Windows x64     | `observer-windows-x64.exe`     |
+| Windows x64     | `observer-windows-x64.zip`     |
 
-Each release also ships `SHA256SUMS.txt` for verification. The binaries are
-self-contained (no runtime to install).
+Each release also ships `SHA256SUMS.txt` for verification, a compressed `.gz` copy
+of the Linux and macOS binaries, which is what the install script downloads, and
+the plain `observer-windows-x64.exe`. The binaries are self-contained (no runtime
+to install).
 
 ### From source (Node)
 
@@ -170,11 +172,12 @@ pages:
 
 ```bash
 node --test            # run the unit tests (no install needed)
-bun run build:binaries # cross-compile all platform binaries into dist/ (needs Bun)
+bun run build:binary   # build the binary for this system into dist/ (needs Bun 1.5.0 or newer)
+OBSERVER_CLI_BIN=dist/observer-linux-x64 node --test   # run the same tests with that binary
 ```
 
-Releases are cut by pushing a `cli-v*` tag in the source repository; CI builds
-every platform binary and attaches them to the GitHub Release.
+Releases are cut by pushing a `cli-v*` tag in the source repository; CI builds and
+tests each binary on its own platform and attaches them to the GitHub Release.
 
 ## License
 

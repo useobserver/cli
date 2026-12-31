@@ -9,7 +9,7 @@
 # the script runs under `sh` -- putting it on `curl` has no effect:
 #   curl -fsSL .../install.sh | OBSERVER_INSTALL_DIR="$HOME/.local/bin" sh
 #
-# Windows: download observer-windows-x64.exe from the Releases page directly.
+# Windows: download observer-windows-x64.zip from the Releases page directly.
 set -eu
 
 REPO="useobserver/cli"
@@ -62,10 +62,18 @@ fi
 
 echo "Downloading ${asset}"
 tmp=$(mktemp)
-trap 'rm -f "$tmp"' EXIT
+trap 'rm -f "$tmp" "$tmp.gz"' EXIT
+# The compressed file is less than half the size. Releases before 1.2.0 don't
+# have one, so without it (or without gzip) the plain file is downloaded.
 # -f makes curl exit non-zero on HTTP errors (e.g. a 404 when no release exists
 # yet), so `set -e` aborts before we install a half-written or error-page file.
-curl -fSL --proto '=https' --tlsv1.2 "$url" -o "$tmp"
+file="$tmp"
+if command -v gzip >/dev/null 2>&1 && curl -fsSL --proto '=https' --tlsv1.2 "$url.gz" -o "$tmp.gz" 2>/dev/null; then
+  asset="$asset.gz"
+  file="$tmp.gz"
+else
+  curl -fSL --proto '=https' --tlsv1.2 "$url" -o "$tmp"
+fi
 
 # Verify the download against the release's SHA256SUMS.txt. A digest that does
 # not match, or a file with no line for this asset, stops the install. A release
@@ -73,7 +81,7 @@ curl -fSL --proto '=https' --tlsv1.2 "$url" -o "$tmp"
 # OBSERVER_REQUIRE_CHECKSUM=1. To pin a version, download that release's asset
 # and SHA256SUMS.txt from https://github.com/$REPO/releases/tag/<tag> yourself.
 sums=$(mktemp)
-trap 'rm -f "$tmp" "$sums"' EXIT
+trap 'rm -f "$tmp" "$tmp.gz" "$sums"' EXIT
 sums_url="https://github.com/${REPO}/releases/latest/download/SHA256SUMS.txt"
 if command -v sha256sum >/dev/null 2>&1; then
   digest_of() { sha256sum "$1" | cut -d' ' -f1; }
@@ -82,7 +90,7 @@ elif command -v shasum >/dev/null 2>&1; then
 else
   digest_of() { return 1; }
 fi
-if curl -fsSL --proto '=https' --tlsv1.2 "$sums_url" -o "$sums" 2>/dev/null && actual=$(digest_of "$tmp"); then
+if curl -fsSL --proto '=https' --tlsv1.2 "$sums_url" -o "$sums" 2>/dev/null && actual=$(digest_of "$file"); then
   want=$(awk -v a="$asset" '{ f = $2; sub(/^\*/, "", f); if (f == a) { print $1; exit } }' "$sums")
   if [ -z "$want" ]; then
     echo "SHA256SUMS.txt has no entry for ${asset}; refusing to install." >&2
@@ -100,6 +108,11 @@ else
   echo "Warning: could not verify the download against SHA256SUMS.txt; continuing." >&2
 fi
 rm -f "$sums"
+# Only unpacked once its checksum is right.
+if [ "$file" != "$tmp" ]; then
+  gzip -dc "$file" > "$tmp"
+  rm -f "$file"
+fi
 chmod +x "$tmp"
 
 # Ensure the destination exists before moving into it. The old script moved into
