@@ -111,9 +111,19 @@ observer apply -f observer.yaml --prune
 observer export --format yaml -o observer.yaml       # config-managed only
 observer export --all --format yaml -o observer.yaml # include console-managed objects
 
+# Delete one metric, service, slo or page by its key or id (not reversible)
+observer delete metric api-latency
+observer delete metric api-latency --cascade  # also the SLOs on it, and its place on pages
+observer delete page hello --console-made     # one that was made in the console
+
 observer --version
 observer --help
 ```
+
+`delete` refuses when something else depends on the object and lists what, until
+you pass `--cascade`. A key from `observer export --all` names a console-made
+object too. Remove a deleted object from your document as well, or the next
+`apply` creates it again.
 
 `apply` reads from stdin when the file is `-` (`observer apply -f - < observer.yaml`).
 
@@ -154,7 +164,7 @@ pages:
   apply restores it to the document (config wins for the keys it owns). The
   console shows a drift badge.
 - **`--prune`** deletes config-managed objects that disappeared from the
-  document. Off by default.
+  document. Off by default. To delete a single one, use `observer delete`.
 
 ## Development
 

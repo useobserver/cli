@@ -4,6 +4,7 @@
 //
 //   observer apply  -f observer.yaml [--dry-run] [--prune]
 //   observer export [--all] [--format yaml] [-o observer.yaml]
+//   observer delete <metric|service|slo|page> <key or id> [--cascade] [--console-made]
 //   observer --version | --help
 //
 // Env:
@@ -47,12 +48,16 @@ export function insecureBaseUrlWarning(base) {
   return `warning: OBSERVER_API_URL (${u.protocol}//${u.host}) is not https; your API key is sent unencrypted.`;
 }
 
+// What `observer delete` takes, and the API path of each. The plural works too.
+const DELETE_KINDS = { metric: "metrics", service: "services", slo: "slos", page: "pages" };
+
 // Pure arg parser. Never throws / exits — collects unrecognized tokens into
 // `unknown` so main() can reject them. Flags that consume a value refuse to
 // swallow a following flag (so `apply -f --dry-run` is a usage error, not a
 // readFileSync('--dry-run') ENOENT). `-` is the explicit stdin marker.
 export function parseArgs(argv) {
   const a = { cmd: argv[0], file: null, out: null, dryRun: false, prune: false, all: false, format: "json", unknown: [] };
+  if (a.cmd === "delete") return parseDeleteArgs(argv, a);
   for (let i = 1; i < argv.length; i++) {
     const t = argv[i];
     if (t === "-f" || t === "--file" || t === "-o" || t === "--out" || t === "--format") {
@@ -74,6 +79,32 @@ export function parseArgs(argv) {
     } else a.unknown.push(t);
   }
   return a;
+}
+
+// `delete` names exactly one thing: `kind` is the API path, `target` its key or
+// id. What is missing or not a kind lands in `unknown`, like a wrong flag.
+function parseDeleteArgs(argv, a) {
+  const words = [];
+  for (const t of argv.slice(1)) {
+    if (t === "--cascade") a.cascade = true;
+    else if (t === "--console-made") a.consoleMade = true;
+    else if (t.startsWith("-") || words.length === 2) a.unknown.push(t);
+    else words.push(t);
+  }
+  const [kind, target] = words;
+  const noun = Object.keys(DELETE_KINDS).find((k) => k === kind || DELETE_KINDS[k] === kind);
+  if (kind && !noun) a.unknown.push(`${kind} (one of ${Object.keys(DELETE_KINDS).join(", ")})`);
+  else if (!kind || !target) a.unknown.push(`delete (missing ${kind ? `the ${noun}'s key or id` : "what to delete"})`);
+  else Object.assign(a, { noun, kind: DELETE_KINDS[noun], target });
+  return a;
+}
+
+// The answer to a delete. The API names its own options in a refusal; here
+// they are flags. Pure (testable).
+export function formatDeleteResponse(res, json, { noun, target }) {
+  if (res?.ok && json?.deleted !== true) return NOT_OBSERVER.replace("applied", "deleted");
+  if (res?.ok) return `Deleted ${noun} ${json.config_key ?? target}`;
+  return formatProblem(res, json).replaceAll("cascade=true", "--cascade").replaceAll("console_made=true", "--console-made");
 }
 
 // A failed request (any non-2xx) as one readable block: the RFC 7807 title,
@@ -150,8 +181,15 @@ const HELP = `observer ${VERSION} — Observer config-as-code CLI
 Usage:
   observer apply  -f <file> [--dry-run] [--prune]            apply (or plan) a config document
   observer export [--all] [--format yaml|json] [-o <file>]   dump current config
+  observer delete <kind> <key or id> [--cascade] [--console-made]
+                                                             delete one metric, service, slo or page
   observer --version                                         print version
   observer --help                                            print this help
+
+Delete:
+  --cascade        also delete or detach what depends on it (a metric's SLOs, a page's subscribers)
+  --console-made   also when it was made in the console, not by a config document
+  export --all lists the keys, console-made ones included.
 
 Environment:
   OBSERVER_API_URL   API base URL (default ${DEFAULT_API_URL})
@@ -254,6 +292,20 @@ async function run(argv) {
     if (args.out) writeFileSync(args.out, text);
     else await print(process.stdout, text);
     process.exit(0);
+  }
+
+  if (args.cmd === "delete") {
+    const qs = new URLSearchParams();
+    if (args.cascade) qs.set("cascade", "true");
+    if (args.consoleMade) qs.set("console_made", "true");
+    const res = await fetch(`${base}/api/v1/${args.kind}/${encodeURIComponent(args.target)}?${qs}`, { method: "DELETE", headers: authHeaders });
+    const json = await res.json().catch(() => null);
+    const deleted = res.ok && json?.deleted === true;
+    await print(
+      deleted ? process.stdout : process.stderr,
+      formatDeleteResponse({ ok: res.ok, status: res.status, statusText: res.statusText, retryAfter: res.headers.get("retry-after") }, json, args),
+    );
+    process.exit(deleted ? 0 : 1);
   }
 
   console.error(`unknown command: ${args.cmd}\n`);

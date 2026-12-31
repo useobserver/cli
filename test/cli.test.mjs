@@ -7,7 +7,7 @@ import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { createServer } from "node:http";
 import { fileURLToPath } from "node:url";
-import { parseArgs, formatResult, formatApplyResponse, formatProblem, VERSION, DEFAULT_API_URL, resolveBaseUrl, insecureBaseUrlWarning } from "../cli.mjs";
+import { parseArgs, formatResult, formatApplyResponse, formatDeleteResponse, formatProblem, VERSION, DEFAULT_API_URL, resolveBaseUrl, insecureBaseUrlWarning } from "../cli.mjs";
 
 test("VERSION is a semver string", () => {
   assert.match(VERSION, /^\d+\.\d+\.\d+/);
@@ -165,11 +165,33 @@ test("formatApplyResponse: a 2xx that is not from the API is not an apply", () =
   assert.match(formatApplyResponse({ ok: true, status: 200 }, null), /Nothing was applied/);
 });
 
+test("parseArgs: delete names one thing, singular or plural, flags anywhere", () => {
+  const a = parseArgs(["delete", "--cascade", "metric", "api-latency", "--console-made"]);
+  assert.deepEqual([a.kind, a.noun, a.target, a.cascade, a.consoleMade, a.unknown], ["metrics", "metric", "api-latency", true, true, []]);
+  assert.equal(parseArgs(["delete", "pages", "status"]).kind, "pages");
+  assert.equal(parseArgs(["delete", "slo", "x"]).cascade, undefined);
+});
+
+test("parseArgs: a delete that names nothing, two things or no known kind is a usage error", () => {
+  for (const args of [[], ["metric"], ["metric", "a", "b"], ["monitor", "a"], ["metric", "a", "--force"], ["constructor", "a"]])
+    assert.notDeepEqual(parseArgs(["delete", ...args]).unknown, [], args.join(" "));
+});
+
+test("formatDeleteResponse: says what went, and a refusal names the CLI's flags", () => {
+  const args = { noun: "metric", target: "9b1c" };
+  assert.equal(formatDeleteResponse({ ok: true, status: 200 }, { deleted: true, id: "9b1c", config_key: "api" }, args), "Deleted metric api");
+  assert.equal(formatDeleteResponse({ ok: true, status: 200 }, { deleted: true, id: "9b1c", config_key: null }, args), "Deleted metric 9b1c");
+  assert.match(formatDeleteResponse({ ok: true, status: 200 }, null, args), /Nothing was deleted/);
+  const no = formatDeleteResponse({ status: 409 }, { title: "in_use", detail: "Remove the references first, or repeat with cascade=true." }, args);
+  assert.equal(no, "Error 409: in_use — Remove the references first, or repeat with --cascade.");
+  assert.match(formatDeleteResponse({ status: 409 }, { title: "not_config_managed", detail: "repeat with console_made=true." }, args), /with --console-made\./);
+});
+
 // The commands run as a process against a small local server.
 async function withServer(handler, fn) {
   const seen = [];
   const server = createServer((req, res) => {
-    seen.push(req.url);
+    seen.push(req.method === "GET" || req.method === "POST" ? req.url : `${req.method} ${req.url}`);
     handler(req, res);
   });
   await new Promise((r) => server.listen(0, "127.0.0.1", r));
@@ -183,14 +205,14 @@ async function withServer(handler, fn) {
 const bin = fileURLToPath(new URL("../bin.mjs", import.meta.url));
 const direct = fileURLToPath(new URL("../cli.mjs", import.meta.url));
 
-function runCli(entry, args, base) {
+function runCli(entry, args, base, { readAfter = 300 } = {}) {
   const child = spawn(process.execPath, [entry, ...args], {
     env: { ...process.env, OBSERVER_API_URL: base, OBSERVER_API_KEY: "obs_pub_test" },
     stdio: ["pipe", "pipe", "pipe"],
   });
   let out = "";
   // A slow reader, as in `observer export | gzip`: the pipe fills up first.
-  setTimeout(() => child.stdout.on("data", (d) => (out += d)), 300);
+  setTimeout(() => child.stdout.on("data", (d) => (out += d)), readAfter);
   child.stdin.end("version: 1\n");
   return new Promise((r) => child.on("close", (code) => r({ code, out })));
 }
@@ -216,6 +238,22 @@ test("one command sends one request, from both entries", async () => {
       assert.equal((await runCli(direct, ["apply", "-f", "-"], base)).code, 0);
       assert.equal(seen.length, 2);
     },
+  );
+});
+
+test("delete sends one DELETE for the named thing, and fails when it is refused", async () => {
+  await withServer(
+    (_req, res) => res.setHeader("content-type", "application/json").end('{"deleted":true,"id":"1","config_key":"api"}'),
+    async (base, seen) => {
+      assert.deepEqual(await runCli(bin, ["delete", "metric", "api", "--cascade"], base, { readAfter: 0 }), { code: 0, out: "Deleted metric api\n" });
+      assert.equal((await runCli(bin, ["delete", "page", "hello", "--console-made"], base)).code, 0);
+      assert.equal((await runCli(bin, ["delete", "page"], base)).code, 2);
+      assert.deepEqual(seen, ["DELETE /api/v1/metrics/api?cascade=true", "DELETE /api/v1/pages/hello?console_made=true"]);
+    },
+  );
+  await withServer(
+    (_req, res) => res.writeHead(409, { "content-type": "application/problem+json" }).end('{"title":"in_use"}'),
+    async (base) => assert.equal((await runCli(bin, ["delete", "metric", "api"], base)).code, 1),
   );
 });
 
