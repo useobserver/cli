@@ -47,6 +47,16 @@ export function insecureBaseUrlWarning(base) {
   return `warning: OBSERVER_API_URL (${u.protocol}//${u.host}) is not https; your API key is sent unencrypted.`;
 }
 
+// What is wrong with the API key before anything is sent, or null.
+export function apiKeyProblem(key) {
+  if (!key) return "OBSERVER_API_KEY is not set. Create a key in the console under Developers (keys come with Starter and every larger plan), then: export OBSERVER_API_KEY=obs_pub_...";
+  if (key.startsWith("obs_live_")) return "OBSERVER_API_KEY holds an agent's key (obs_live_), which only lets an agent report in. Create an API key in the console under Developers.";
+  return null;
+}
+
+// `observer apply` with nothing to read waits for somebody to type, which looks like it hangs.
+export const READS_KEYBOARD = "Reading the document from your keyboard; end it with Ctrl-D. Did you mean: observer apply -f observer.yaml?";
+
 // What `observer delete` takes, and the API path of each. The plural works too.
 const DELETE_KINDS = { metric: "metrics", service: "services", slo: "slos", page: "pages" };
 
@@ -258,13 +268,15 @@ async function run(argv) {
   const insecure = insecureBaseUrlWarning(base);
   if (insecure) console.error(insecure);
   const key = env("OBSERVER_API_KEY");
-  if (!key) {
-    console.error("OBSERVER_API_KEY is not set");
+  const keyIssue = apiKeyProblem(key);
+  if (keyIssue) {
+    console.error(keyIssue);
     return 2;
   }
   const authHeaders = { Authorization: `Bearer ${key}` };
 
   if (args.cmd === "apply") {
+    if (!args.file && process.stdin.isTTY) console.error(READS_KEYBOARD);
     const body = readFileSync(args.file && args.file !== "-" ? args.file : 0, "utf8"); // file, or stdin for none or "-"
     const qs = new URLSearchParams();
     if (args.dryRun) qs.set("dryRun", "true");

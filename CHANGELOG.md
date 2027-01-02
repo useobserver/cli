@@ -5,6 +5,11 @@ What changed in the Observer CLI. Versions follow [semver](https://semver.org). 
 
 ## Unreleased
 
+### Clearer answers
+
+- `observer apply` without a file says that it reads from your keyboard, and how to name a file. Before, it waited and said nothing.
+- When `OBSERVER_API_KEY` is missing, the CLI says where to create a key. When it holds an agent's key, it says so before anything is sent.
+
 ## 1.2.0 (2026-12-31)
 
 This release makes the program much smaller, adds a way to delete a single thing, and fixes two faults of the downloaded program. There is nothing to change when you upgrade.

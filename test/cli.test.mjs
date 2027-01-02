@@ -10,7 +10,7 @@ import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { parseArgs, formatResult, formatApplyResponse, formatDeleteResponse, formatProblem, VERSION, DEFAULT_API_URL, resolveBaseUrl, insecureBaseUrlWarning } from "../cli.mjs";
+import { parseArgs, formatResult, formatApplyResponse, formatDeleteResponse, formatProblem, VERSION, DEFAULT_API_URL, resolveBaseUrl, insecureBaseUrlWarning, apiKeyProblem, READS_KEYBOARD } from "../cli.mjs";
 
 test("VERSION is a semver string", () => {
   assert.match(VERSION, /^\d+\.\d+\.\d+/);
@@ -153,6 +153,13 @@ test("formatApplyResponse: 422 config_invalid and success keep the old rendering
 test("formatProblem: carries the upgrade link", () => {
   const out = formatProblem({ status: 403 }, { title: "quota_exceeded", upgrade: { label: "Pro", url: "https://use.observer/pricing" } });
   assert.ok(out.includes("Upgrade to Pro: https://use.observer/pricing"));
+});
+
+test("apiKeyProblem: says where a key comes from, and knows an agent's key", () => {
+  assert.match(apiKeyProblem(undefined), /OBSERVER_API_KEY is not set\. Create a key in the console under Developers/);
+  assert.match(apiKeyProblem("obs_live_x"), /holds an agent's key/);
+  assert.equal(apiKeyProblem("obs_pub_x"), null);
+  assert.match(READS_KEYBOARD, /observer apply -f observer\.yaml/);
 });
 
 test("insecureBaseUrlWarning: warns on non-https hosts, not on https or loopback", () => {
